@@ -1,0 +1,97 @@
+"""Central configuration for Ryuuk.
+
+All values come from config.yaml (if present) or sensible defaults.
+Nothing here requires the user to touch GitHub, Supabase, or any cloud.
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+def _load_yaml(path: str) -> dict:
+    try:
+        import yaml  # PyYAML is optional
+        with open(path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+
+@dataclass
+class Config:
+    # --- Identity ---
+    pair: str = "EUR/USD"
+
+    # --- Data (Twelve Data) ---
+    twelvedata_api_key: str = ""
+    use_demo_data: bool = False          # True => synthetic data, no key needed
+
+    # --- Timeframes ---
+    timeframes: tuple = ("1m", "3m")
+
+    # --- Signal policy ---
+    signals_per_day_min: int = 10
+    signals_per_day_max: int = 20
+    confidence_threshold: float = 0.75   # base; adapts dynamically
+    max_loss_in_20: int = 1              # hard budget: at most 1 loss per rolling 20
+
+    # --- Session filter (GMT) ---
+    trade_hours_gmt: tuple = ((8, 16),)  # London + London/NY window
+    block_news_minutes: int = 10         # no trades around high-impact events
+
+    # --- Voting ---
+    vote_min_indicators: int = 3         # fewer active votes => block
+    vote_margin: float = 0.15            # min normalized margin to confirm majority
+    vote_abstain_noise: float = 0.30     # votes below this strength abstain
+
+    # --- Model ---
+    model_type: str = "gbm"              # gbm | logreg
+    retrain_every_minutes: int = 60      # continuous retraining cadence
+    holdout_ratio: float = 0.25
+    train_min_samples: int = 500
+
+    # --- Storage ---
+    db_path: str = "ryuuk.db"            # SQLite fallback (offline/demo)
+    supabase_db_url: str = ""            # Postgres connection string (primary DB)
+    supabase_project_ref: str = ""
+
+    # --- Alerts ---
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+
+    # --- Binary options math ---
+    payout_percent: float = 80.0
+
+    # --- Maintenance ---
+    candle_retention_days: int = 120    # prune older candles automatically
+    dashboard_port: int = 8787
+
+    def __post_init__(self):
+        env = os.environ.get("RYUUK_ENV_FILE", ".env")
+        if os.path.exists(env):
+            try:
+                from dotenv import load_dotenv
+                load_dotenv(env)
+            except Exception:
+                pass
+        self.twelvedata_api_key = os.environ.get("TWELVEDATA_API_KEY", self.twelvedata_api_key)
+        self.telegram_bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", self.telegram_bot_token)
+        self.telegram_chat_id = os.environ.get("TELEGRAM_CHAT_ID", self.telegram_chat_id)
+        self.payout_percent = float(os.environ.get("PAYOUT_PERCENT", self.payout_percent))
+        self.db_path = os.environ.get("RYUUK_DB", self.db_path)
+        self.supabase_db_url = os.environ.get("SUPABASE_DB_URL", self.supabase_db_url)
+        self.supabase_project_ref = os.environ.get("SUPABASE_PROJECT_REF", self.supabase_project_ref)
+        if not self.twelvedata_api_key:
+            self.use_demo_data = True
+
+
+_cfg: Config | None = None
+
+
+def get_config() -> Config:
+    global _cfg
+    if _cfg is None:
+        merged = _load_yaml("config.yaml")
+        _cfg = Config(**{k: v for k, v in merged.items() if k in Config.__dataclass_fields__})
+    return _cfg
