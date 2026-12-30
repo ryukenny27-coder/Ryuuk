@@ -11,11 +11,11 @@ voting system's weights are evidence-based, not guessed.
 from __future__ import annotations
 
 import math
-import pickle
+import json
 import time
 from pathlib import Path
 
-from .features import extract_features, make_label
+from .features import extract_features, supervised_samples
 
 
 class SignalModel:
@@ -47,15 +47,9 @@ class SignalModel:
     # ---------- training ----------
     def train(self, candles: list[dict], vote_stats: dict[str, float] | None = None) -> dict:
         rows, labels = [], []
-        for i in range(30, len(candles)):
-            f = extract_features(candles[:i + 1])
-            if not f:
-                continue
-            y = make_label(candles[:i + 1])
-            if y == 0:
-                continue
-            rows.append(f)
-            labels.append(y)
+        for _, features, label in supervised_samples(candles, getattr(self, "step", 60)):
+            rows.append(features)
+            labels.append(label)
 
         if len(rows) < 50:
             raise ValueError(f"Not enough samples to train: {len(rows)}")
@@ -125,24 +119,35 @@ class SignalModel:
 
     # ---------- persistence ----------
     def save(self, path: str) -> str:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "wb") as fh:
-            pickle.dump({"model": self.model, "weights": self.vote_weights,
-                         "type": self.model_type, "trained_at": self.trained_at}, fh)
+        from .storage import write_json
+        write_json(path, {"version": 2, "model": self.model, "weights": self.vote_weights,
+                          "type": self.model_type, "trained_at": self.trained_at,
+                          "data_mode": getattr(self, "data_mode", "demo"),
+                          "step": getattr(self, "step", 60)})
         return path
 
     def load(self, path: str) -> bool:
-        if not Path(path).exists():
+        # Legacy pickle files are deliberately not deserialized.
+        if Path(path).suffix != ".json":
             return False
-        with open(path, "rb") as fh:
-            data = pickle.load(fh)
-        m = data.get("model") or {}
-        self.weights = m.get("weights", [])
-        self.bias = m.get("bias", 0.0)
-        self.mean = m.get("mean", [])
-        self.std = m.get("std", [])
-        self.vote_weights = data.get("weights", {})
-        self.model_type = data.get("type", self.model_type)
-        self.trained_at = data.get("trained_at", "")
-        self.model = m
-        return bool(self.weights)
+        try:
+            data = json.loads(Path(path).read_text())
+            if data.get("version") != 2:
+                return False
+            m = data["model"]
+            weights, mean, std = m["weights"], m["mean"], m["std"]
+            if not (len(weights) == len(mean) == len(std) == 9):
+                return False
+            if not all(math.isfinite(float(v)) for v in weights + mean + std + [m["bias"]]):
+                return False
+            self.weights, self.mean, self.std = [float(v) for v in weights], [float(v) for v in mean], [float(v) for v in std]
+            self.bias = float(m["bias"])
+            self.vote_weights = data.get("weights", {})
+            self.model_type = "logreg"
+            self.trained_at = data.get("trained_at", "")
+            self.data_mode = data["data_mode"]
+            self.step = data["step"]
+            self.model = m
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False

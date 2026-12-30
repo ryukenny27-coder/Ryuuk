@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+.venv
+.ryuuk
+__pycache__
+**/__pycache__
+*.db*
+models
+config.yaml
+tests
+.coverage

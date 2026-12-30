@@ -1,0 +1,16 @@
+services:
+  ryuuk:
+    build: .
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      RYUUK_DB: /data/ryuuk.db
+      RYUUK_STATE_DIR: /data/state
+    volumes:
+      - ryuuk-data:/data
+    stop_grace_period: 45s
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  ryuuk-data:

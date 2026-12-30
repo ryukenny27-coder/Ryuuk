@@ -1,60 +1,55 @@
-"""News filter — hard rule: no trades near high-impact economic releases.
-
-Blocks trades within `block_news_minutes` before and after any high-impact
-calendar event. The calendar is fetched from Twelve Data and refreshed on
-schedule; in demo mode there are no events, so nothing is blocked.
-"""
-from __future__ import annotations
-
+"""News gate: unavailable, malformed or stale calendar blocks new paper signals."""
 import logging
 import threading
 import time
 
-log = logging.getLogger("ryuuk.news")
+log = logging.getLogger('ryuuk.news')
 
 
 class NewsFilter:
-    def __init__(self, source, block_minutes: int = 10):
-        self.source = source
-        self.block_minutes = block_minutes
-        self._ranges: list[tuple[int, int]] = []
+    def __init__(self, source, block_minutes=10):
+        self.source, self.block_minutes = source, block_minutes
+        self._ranges = []
         self._lock = threading.Lock()
+        self.last_success = 0
+        self.available = False
+        self.max_age_seconds = 1800
 
-    def refresh(self) -> int:
-        """Re-fetch the calendar and rebuild blocked windows."""
+    def refresh(self):
+        now = int(time.time())
         try:
             events = self.source.fetch_calendar()
-        except Exception as e:
-            log.warning("calendar fetch failed: %s", e)
+            if not isinstance(events, list):
+                raise ValueError('Invalid calendar')
+            ranges = []
+            for event in events:
+                ts = event.get('ts', 0)
+                importance = str(event.get('importance', '')).lower()
+                if not isinstance(ts, (int, float)) or ts <= 0 or importance not in ('low', 'medium', 'moderate', 'high', '1', '2', '3'):
+                    raise ValueError('Unknown calendar schema')
+                if importance in ('high', '3') and abs(ts-now) <= 3*86400:
+                    ranges.append((ts-self.block_minutes*60, ts+self.block_minutes*60))
+        except Exception as exc:
+            with self._lock:
+                self.available = False
+            log.warning('Calendar unavailable (%s); new signals blocked', type(exc).__name__)
             return len(self._ranges)
-
-        now = int(time.time())
-        ranges = []
-        for ev in events:
-            ts = ev.get("ts", 0)
-            if not ts or abs(ts - now) > 3 * 86400:  # only near-term events
-                continue
-            if ev.get("importance") == "high":
-                ranges.append((ts - self.block_minutes * 60,
-                               ts + self.block_minutes * 60))
         with self._lock:
             self._ranges = sorted(ranges)
-        log.info("news filter: %d high-impact windows active", len(ranges))
+            self.last_success, self.available = now, True
         return len(ranges)
 
-    def blocked(self, ts: int | None = None) -> bool:
-        ts = ts or int(time.time())
+    def blocked(self, ts=None):
+        ts = int(time.time()) if ts is None else ts
         with self._lock:
-            for start, end in self._ranges:
-                if start <= ts <= end:
-                    return True
-        return False
+            if not self.available or not 0 <= ts-self.last_success <= self.max_age_seconds:
+                return True
+            return any(start <= ts <= end for start, end in self._ranges)
 
-    def next_block_in(self) -> int:
-        """Seconds until the next blocked window (0 if currently blocked)."""
+    def next_block_in(self):
         now = int(time.time())
         with self._lock:
             for start, end in self._ranges:
                 if now <= end:
-                    return max(0, start - now)
-        return -1  # nothing upcoming
+                    return max(0, start-now)
+        return -1

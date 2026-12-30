@@ -1,81 +1,187 @@
-# Ryuuk
+# 🐉 Ryuuk — EUR/USD paper-trading control room
 
-An adaptive, self-training trading bot that predicts **EUR/USD** 1-minute and 3-minute
-candles **before** the trade window opens, and sends instant high-quality signals
-for binary-options trading (Pocket Option / Quotex).
+**Fake money only. No broker login, no real order placement.**
 
-**Signals only — no live order placement.** Data, signals, trades, models and
-metrics all live in your **Supabase** Postgres database (SQLite fallback offline).
+Ryuuk watches EUR/USD, looks for setups every five minutes, records paper results,
+and tests new models in the background. **19 wins in 20 and at most 2 AVOIDs are
+aspirational training targets, not guarantees or enforced statistics.** Losses
+and AVOIDs are never hidden. Weak setups are never forced.
 
-## What it does
+## Telegram menu
 
-- Streams live EUR/USD candles from **Twelve Data** (WebSocket — no polling lag)
-- Runs **all trading methods** as non-lagging indicators: trend, momentum,
-  mean reversion, breakout, volatility, scalping
-- **Majority voting**: each indicator votes LONG/SHORT/ABSTAIN, weighted by
-  historical performance; split vote = no trade
-- **Model prediction** blends vote direction with learned probability
-- **Adaptive**: auto regime detection (trending / ranging / volatile / dead)
-  adjusts confidence thresholds and strategy weights automatically
-- **Quality gates**: 10–20 signals/day, London/NY session only, **news filter**
-  (no trades 10 min around high-impact releases), max 1 loss in 20 (rolling) —
-  count flexes down, quality never does
-- **Full auto lifecycle**: database storage → backtest → forward test →
-  continuous retraining → promotion → maintenance & waste cleanup
-- **Instant alerts**: Telegram + live web dashboard
+| Button / command | What it does |
+|---|---|
+| Start `/start` | Open the control room |
+| Signals `/signals` | View session progress and latest historical signals |
+| ▶ Generate 20 | Start a session aiming for 20 completed paper trades |
+| ⏹ Stop | Stop new session signals; still publish the pending result |
+| Account `/account` | User profile and recent paper results, not a broker account |
+| Model `/model` | Loaded model, validation results, and learning status |
+| Fix issues `/fix` | Retry data/news, check storage, reload a valid model, report remaining issues |
 
-## Setup (simple)
+Only the configured **numeric owner ID in the configured private chat** can use
+controls. Unauthorized updates are ignored. Old queued commands are discarded on
+first startup; send `/start` after the process is running. Use one bot token per
+service; remove any existing Telegram webhook before using long polling.
 
-No GitHub, no cloud setup by you — the **Supabase** database is already created
-(project `ryuuk`), and the schema is already in place.
+### Signal sessions
+
+1. Press **Generate 20**.
+2. On each five-minute boundary, evaluate fresh, completed candles.
+3. Send **LONG**, **SHORT**, or **AVOID**. Default expiry: **1 minute**.
+4. After LONG/SHORT, wait for its exact expiry candle and save the paper result.
+5. Publish that result **before any new prediction**. Failed delivery blocks new
+   signals and is retried. Messages may be duplicated after an ambiguous network
+   failure; trade results are recorded only once. Expired alerts are marked historical.
+6. Finish after 20 completed paper trades, or press Stop. AVOIDs and missing-data
+   VOID results do not count toward the 20. One loss or two AVOIDs do **not** stop
+   the session or relax checks. A session can take much longer than 100 minutes.
+
+Stop affects the visible session, **not background paper practice or learning**.
+To stop everything, shut down the process/container. Restart recovers saved state.
+Do not delete the database while a paper trade is pending.
+
+## Quick local test (no credentials)
+
+Requires Python 3.10+; the continuous service's SQLite process lock requires Linux/macOS
+(the supplied Docker setup uses Linux).
 
 ```bash
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
+source .venv/bin/activate
 pip install -r requirements.txt
+python -m ryuuk.main demo
+```
 
+`demo` always uses synthetic data and a disposable SQLite database, even if your
+local environment contains production credentials. Demo results prove no real-market edge.
+
+## Configure Telegram and data
+
+```bash
 cp .env.example .env
 ```
 
-Open `.env` and set:
+Fill these values **locally, never in chat or Git**:
 
-```
-TWELVEDATA_API_KEY=your_key      # free tier at twelvedata.com
-TELEGRAM_BOT_TOKEN=...           # optional
-TELEGRAM_CHAT_ID=...             # optional
-PAYOUT_PERCENT=80                # your platform's payout
+- `TELEGRAM_BOT_TOKEN`: token from Telegram's BotFather.
+- `TELEGRAM_OWNER_ID`: your numeric Telegram user ID.
+- `TELEGRAM_CHAT_ID`: your numeric private-chat ID. Open your bot and send `/start`.
+- `TWELVEDATA_API_KEY`: a market-data key; empty means **DEMO**, not live market data.
+- `PAPER_TIMEFRAME`: `1m` (default) or `3m`. Five-minute checks use 1m;
+  UTC-aligned 3m candles are eligible on common 15-minute boundaries instead.
 
-# Supabase connection (pre-filled for the ryuuk project)
-SUPABASE_DB_URL=postgresql://postgres:ryuukdb2026pass@db.pelmamzhuntczwsodzwn.supabase.co:5432/postgres
-SUPABASE_PROJECT_REF=pelmamzhuntczwsodzwn
-```
-
-The connection string is pre-filled; if Supabase rotates it, copy a fresh one from
-**Project Settings → Database → Connection string**. Without a Twelve Data key the
-bot runs in **DEMO mode** (synthetic data), and without the Supabase URL it falls
-back to local SQLite — everything still works.
-
-## Commands
+Then run:
 
 ```bash
-python -m ryuuk.main demo       # quick end-to-end run on synthetic data
-python -m ryuuk.main train      # train + validate + register a model
-python -m ryuuk.main backtest   # backtest 1m and 3m on real history
-python -m ryuuk.main live       # live stream + dashboard + auto-retrain loop
+python -m ryuuk.main live
 ```
 
-The dashboard opens at `http://localhost:8787` when running `live`.
+The service does **not** start the old unauthenticated web dashboard or open any
+HTTP ports. Telegram controls use outbound polling. Without complete Telegram
+configuration it runs background paper practice only.
 
-## How to use it
+Market data uses Twelve Data's **REST time-series polling**, not assumed WebSocket
+candle messages. It requests UTC `1min` / `3min` data and ignores forming, malformed,
+duplicate, stale, or discontinuous inputs. Check your provider's current plan,
+rate limits, interval support, candle finalization, and economic-calendar response.
+**Live-provider interoperability has not been verified here.** If the calendar
+endpoint is unsupported, errors, or becomes stale, new signals stay blocked.
+There is no automatic switch from failed live data to synthetic data.
 
-1. Run `backtest` — check the win rate and expectancy on real history.
-2. Run `live` — the bot streams, predicts, and alerts (Telegram + dashboard).
-3. It retrains itself every hour, promotes only better models, and prunes waste.
+## Continuous learning
 
-**The win-rate target (max 1 loss in 20) is enforced live** — if the rolling
-budget is breached, the bot stops sending signals until the next retrain
-re-validates. Signals only fire in the London/NY window (08:00–16:00 GMT).
+- Data/results and learning scheduler wake roughly every minute while running.
+- Expensive retraining runs hourly, off the event loop, with one training job at a time.
+- Features end at candle T; the label is candle T+1. Gaps are excluded.
+- Older 75% trains; newer 25% validates. Minimum sample counts and positive simulated
+  holdout expectancy are required. Candidates are compared on the **same holdout**.
+- Initial model: holdout-qualified, paper-only probation. If none qualifies, stay untrained.
+- Upgrades: additionally beat the incumbent on at least 100 **forward shadow predictions**
+  recorded before their target candle exists, with positive simulated expectancy.
+- Accepted upgrades load into the running predictor. Demo/live models and 1m/3m
+  models are not mixed. Use separate databases and state directories when changing modes.
+- Shadow evaluation measures direction predictions, not the full filtered signal strategy.
+  Small gains are not statistical proof; repeated validation selection can overfit.
+- Current safeguards check weekday/session (default 08:00–16:00 UTC), fresh data,
+  known news, market regime, indicator voting, and model agreement/confidence.
+- No promise of a minimum signal count, calibrated probability, profitable strategy,
+  or automatic recovery from every failure. **There is no automatic performance rollback yet.**
 
-## Config
+Six indicator groups vote: trend, momentum, mean reversion, breakout, volatility,
+and scalping. The implemented model is pure-Python logistic regression. Its blend
+with vote strength is a **score**, not a verified win probability.
 
-Everything lives in `ryuuk/config.py` (defaults) and `config.yaml` (optional overrides).
+Paper settlement compares the target candle's close with its open. Stake is 1
+simulated unit; default win payout is 0.8 units, loss is -1. Flat candles are losses.
+Missing expiry candles become VOID, never invented wins. Prices from a data feed
+can differ from your broker; this does not reproduce actual execution.
+
+## Storage and security
+
+Default: local `ryuuk.db` for candles, paper records, models metadata, user profile,
+session state, Telegram update offset, and durable notification outbox.
+Model JSON files and health heartbeat: `.ryuuk/`. Keep both on persistent storage.
+Only one service may use a database/bot at a time (SQLite file lock / Postgres advisory lock).
+
+Optional Supabase: set `SUPABASE_DB_URL` with an appropriately restricted Postgres
+connection string, provision `sql/schema.sql`, then run. Use a direct or **session-pooler**
+connection, not transaction pooling (the service uses session advisory locks).
+The application can create its runtime-state table/index but not the entire schema.
+Postgres integration requires a separate deployment test; automated tests cover SQLite.
+Existing duplicate `trades.signal_id` values must be reviewed before adding the
+unique index. No historical records are automatically deleted to make migration succeed.
+Old pickle model files are deliberately rejected; retrain to produce versioned JSON.
+
+**Earlier repository revisions contained a database password. Rotate it in Supabase
+before using that database, update deployments, and review access logs. Removing it
+from current files does not revoke it or erase history.**
+
+Fix issues never rotates credentials, wipes data, resets losses, changes strategy
+thresholds, or bypasses news checks. Missing keys, unsupported APIs, broken schemas,
+and unavailable infrastructure can require manual action.
+
+## Run continuously with Docker
+
+Create `.env` first, then:
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+# Stop everything:
+docker compose down
+```
+
+One service, persistent named volume, non-root user, restart policy, no published
+ports. A heartbeat health check detects a stalled process, not profitable predictions
+or guaranteed market-data health. Docker restart policies restart exited containers,
+not merely unhealthy ones. An always-on host with outbound Telegram/Twelve Data access
+is still required. Forex is not open all weekend; learning cannot create missing data.
+Deployment has been supplied, not performed or tested against live services.
+
+## Developer checks
+
+```bash
+pip install -r requirements-dev.txt
+ruff check ryuuk tests --select F
+python -m unittest discover -s tests -v
+python -m compileall -q ryuuk tests
+pip check
+```
+
+Tests use temporary SQLite databases, synthetic data, fake clocks, and mocked
+network calls. CI runs on Python 3.10–3.13.
+
+Other commands:
+
+```bash
+python -m ryuuk.main train
+python -m ryuuk.main backtest
+```
+
+`backtest` is an explicitly labelled historical replay that may overlap training;
+it is **not independent validation**. Historical replay temporarily disables live
+session/cap/loss/news gates and restores them afterwards. Paper service treats the
+95% goal and low AVOID count as targets, not live loss-budget or daily-cap stops.
+Default strategy parameters can be overridden in local, ignored `config.yaml`;
+copy `config.example.yaml` as a starting point. Do not loosen gates to manufacture wins.

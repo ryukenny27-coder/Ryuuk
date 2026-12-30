@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .paper_db import PaperStateMixin
+
 
 # ---------------------------------------------------------------- SQLite ----
 _SCHEMA = """
@@ -40,6 +42,8 @@ CREATE TABLE IF NOT EXISTS models (
     trained_at TEXT, metrics_json TEXT, model_path TEXT,
     is_active INTEGER DEFAULT 0, note TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_signal_unique ON trades(signal_id);
+CREATE TABLE IF NOT EXISTS runtime_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS metrics (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT, phase TEXT, trades INTEGER, wins INTEGER, losses INTEGER,
@@ -48,7 +52,7 @@ CREATE TABLE IF NOT EXISTS metrics (
 """
 
 
-class SQLiteDatabase:
+class SQLiteDatabase(PaperStateMixin):
     def __init__(self, path: str = "ryuuk.db"):
         self.path = path
         self._lock = threading.Lock()
@@ -172,7 +176,7 @@ class SQLiteDatabase:
         from .config import get_config
         trades = self.recent_trades(pair, limit=window)
         wins = sum(1 for t in trades if t["result"] == "win")
-        losses = len(trades) - wins
+        losses = sum(1 for t in trades if t["result"] == "loss")
         return {"trades": len(trades), "wins": wins, "losses": losses,
                 "breached": losses > get_config().max_loss_in_20}
 
@@ -204,7 +208,7 @@ class SQLiteDatabase:
 
 
 # ---------------------------------------------------------------- Supabase ----
-class SupabaseDatabase:
+class SupabaseDatabase(PaperStateMixin):
     """Postgres backend on Supabase. Single autocommit connection, lock-guarded."""
 
     def __init__(self, db_url: str):
@@ -215,6 +219,8 @@ class SupabaseDatabase:
         with self._conn.cursor() as cur:
             cur.execute("SELECT 1")
             cur.fetchone()
+        self._execute("CREATE TABLE IF NOT EXISTS runtime_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self._execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_signal_unique ON trades(signal_id)")
 
     def _execute(self, sql: str, params: tuple | list | None = None):
         with self._lock:
@@ -311,19 +317,19 @@ class SupabaseDatabase:
         from .config import get_config
         trades = self.recent_trades(pair, limit=window)
         wins = sum(1 for t in trades if t["result"] == "win")
-        losses = len(trades) - wins
+        losses = sum(1 for t in trades if t["result"] == "loss")
         return {"trades": len(trades), "wins": wins, "losses": losses,
                 "breached": losses > get_config().max_loss_in_20}
 
     def register_model(self, metrics: dict, model_path: str, note: str = "") -> int:
-        self._execute("UPDATE models SET is_active=0")
-        rows = self._execute(
-            "INSERT INTO models (trained_at, metrics_json, model_path, is_active, note)"
-            " VALUES (%s,%s,%s,1,%s) RETURNING id",
-            (datetime.now(timezone.utc).isoformat(timespec="seconds"),
-             json.dumps(metrics), model_path, note),
-        )
-        return rows[0]["id"] if rows else 0
+        with self._lock, self._conn.transaction():
+            self._conn.execute("UPDATE models SET is_active=0")
+            row = self._conn.execute(
+                "INSERT INTO models (trained_at,metrics_json,model_path,is_active,note) "
+                "VALUES (%s,%s,%s,1,%s) RETURNING id",
+                (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 json.dumps(metrics), model_path, note)).fetchone()
+            return row[0]
 
     def active_model(self) -> dict | None:
         rows = self._execute(
