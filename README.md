@@ -84,10 +84,52 @@ configuration it runs background paper practice only.
 Market data uses Twelve Data's **REST time-series polling**, not assumed WebSocket
 candle messages. It requests UTC `1min` / `3min` data and ignores forming, malformed,
 duplicate, stale, or discontinuous inputs. Check your provider's current plan,
-rate limits, interval support, candle finalization, and economic-calendar response.
-**Live-provider interoperability has not been verified here.** If the calendar
-endpoint is unsupported, errors, or becomes stale, new signals stay blocked.
-There is no automatic switch from failed live data to synthetic data.
+rate limits, interval support, and candle finalization. There is no automatic
+switch from failed live data to synthetic data.
+
+### Connection fixes and diagnostics
+
+```bash
+python -m ryuuk.main doctor
+```
+
+This prints a credential-safe report without opening the database, polling Telegram,
+or creating paper trades. It does make network calls and consume market API credits.
+It reads `.env` explicitly through the normal config loader, including on Termux.
+
+**News:** the former Twelve Data `/economic_calendar` route returned 404. It has
+been removed. Live news gating now requests the public weekly scheduled-events
+JSON at `https://nfs.faireconomy.media/ff_calendar_thisweek.json` separately, without
+sending the Twelve Data key or any other credentials. The adapter selects EUR/USD
+high-impact events and blocks relevant holiday dates for the whole exported day.
+Offset-aware timestamps are converted to UTC. Empty/malformed responses, ambiguous
+impacts, old/mixed weeks, expired coverage, stale cache and HTTP errors **block new
+signals**, not silently return an empty calendar. A week with no relevant releases
+can be clear only if the nonempty full weekly feed passed validation.
+
+Successful responses are cached for 15 minutes; failed requests also back off for
+at least 15 minutes (bounded 429 Retry-After support). The cache is process-local;
+avoid repeated restarts or running `doctor` immediately before starting `live`,
+which can trigger publisher rate limits. A cached read does not reset
+its original download time. This is a **third-party public feed**, not a complete
+or guaranteed news service: coverage is inferred from its `thisweek` contract and
+event dates. Follow the publisher's terms and rate limits. Unscheduled news and
+missing/rescheduled releases remain limitations. Live access from this environment
+was not tested; the adapter is tested with controlled responses based on the public
+schema used by other integrations. Run `doctor` on your phone to verify actual access.
+
+**Prices:** candle timestamps denote the **open**, not the close. A 1-minute
+candle whose open is 134 seconds old closed 74 seconds ago. The entry limit remains
+**30 seconds after close**; it has not been loosened. At eligible five-minute
+boundaries, live polling can make up to three attempts, ten seconds apart, to catch
+a just-published candle. Attempts are bounded by the original entry window; a slow
+HTTP response can finish later but cannot authorize a late signal. These retries
+consume additional credits. Outside eligible boundaries only one poll is made.
+
+Health reports distinguish a normal late-in-the-minute entry-window closure from
+a feed that is a whole candle behind. If the provider keeps delivering candles
+more than 30 seconds after close, **1-minute signals remain blocked**. Code cannot
+turn delayed market data into real-time data; a suitable timely feed is still needed.
 
 ## Continuous learning
 
