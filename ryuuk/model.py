@@ -1,30 +1,51 @@
-"""Prediction model: lightweight GBM / logistic classifier on non-lagging features.
+"""Prediction model: pure-Python logistic regression on non-lagging features.
+
+No numpy / no scikit-learn — deliberately, so the bot installs on any device
+(including Termux on a phone) without compiling C extensions. A standardized
+logistic regression trained with full-batch gradient descent is fast and
+accurate for this small feature set.
 
 Also produces per-indicator vote weights from historical performance, so the
 voting system's weights are evidence-based, not guessed.
 """
 from __future__ import annotations
 
-import json
 import math
 import pickle
 import time
 from pathlib import Path
 
-from .features import extract_features, make_label, FEATURE_NAMES
+from .features import extract_features, make_label
 
 
 class SignalModel:
-    def __init__(self, model_type: str = "gbm"):
+    def __init__(self, model_type: str = "logreg"):
         self.model_type = model_type
-        self.model = None
+        self.weights: list[float] = []
+        self.bias: float = 0.0
+        self.mean: list[float] = []
+        self.std: list[float] = []
         self.vote_weights: dict[str, float] = {}
         self.trained_at: str = ""
+        self.model = None  # kept for interface compatibility (load/active_model)
+
+    # ---------- math helpers ----------
+    @staticmethod
+    def _sigmoid(z: float) -> float:
+        if z >= 0:
+            return 1.0 / (1.0 + math.exp(-z))
+        e = math.exp(z)
+        return e / (1.0 + e)
+
+    def _standardize(self, x: list[float]) -> list[float]:
+        return [(v - m) / (s or 1.0) for v, m, s in zip(x, self.mean, self.std)]
+
+    @staticmethod
+    def _dot(w: list[float], x: list[float]) -> float:
+        return sum(wi * xi for wi, xi in zip(w, x))
 
     # ---------- training ----------
     def train(self, candles: list[dict], vote_stats: dict[str, float] | None = None) -> dict:
-        import numpy as np
-
         rows, labels = [], []
         for i in range(30, len(candles)):
             f = extract_features(candles[:i + 1])
@@ -36,57 +57,71 @@ class SignalModel:
             rows.append(f)
             labels.append(y)
 
-        if len(rows) < 200:
+        if len(rows) < 50:
             raise ValueError(f"Not enough samples to train: {len(rows)}")
 
-        X = np.array(rows)
-        y = np.array(labels)
+        n_features = len(rows[0])
 
-        if self.model_type == "logreg":
-            from sklearn.linear_model import LogisticRegression
-            self.model = LogisticRegression(max_iter=1000)
-        else:
-            from sklearn.ensemble import GradientBoostingClassifier
-            self.model = GradientBoostingClassifier(
-                n_estimators=120, max_depth=3, learning_rate=0.05,
-                subsample=0.9, random_state=42,
-            )
-        self.model.fit(X, y)
+        # feature standardization (mean/std) for stable gradient descent
+        self.mean = [sum(r[j] for r in rows) / len(rows) for j in range(n_features)]
+        self.std = [
+            (sum((r[j] - self.mean[j]) ** 2 for r in rows) / len(rows)) ** 0.5
+            for j in range(n_features)
+        ]
+
+        X = [self._standardize(r) for r in rows]
+        y01 = [1 if y > 0 else 0 for y in labels]  # 1 = up, 0 = down
+
+        self.weights = [0.0] * n_features
+        self.bias = 0.0
+
+        # full-batch gradient descent
+        lr = 0.1
+        epochs = 400
+        n = len(X)
+        for _ in range(epochs):
+            gw = [0.0] * n_features
+            gb = 0.0
+            for x, y in zip(X, y01):
+                p = self._sigmoid(self._dot(self.weights, x) + self.bias)
+                err = p - y
+                for j in range(n_features):
+                    gw[j] += err * x[j]
+                gb += err
+            for j in range(n_features):
+                self.weights[j] -= lr * gw[j] / n
+            self.bias -= lr * gb / n
+
+        self.model = {"weights": self.weights, "bias": self.bias,
+                      "mean": self.mean, "std": self.std}
         self.trained_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-        # evidence-based vote weights from historical indicator performance
         if vote_stats:
-            self.vote_weights = {
-                k: max(0.2, min(2.0, v)) for k, v in vote_stats.items()
-            }
-        return self.metrics(X, y)
+            self.vote_weights = {k: max(0.2, min(2.0, v)) for k, v in vote_stats.items()}
+        return self.metrics(X, y01)
 
-    def metrics(self, X, y) -> dict:
-        import numpy as np
-        if self.model is None or len(y) == 0:
-            return {"accuracy": 0.0, "samples": 0}
-        pred = self.model.predict(X)
-        acc = float((pred == y).mean())
-        # per-feature importance mapped to vote names (heuristic: keep raw)
-        try:
-            imp = self.model.feature_importances_
-        except AttributeError:
-            imp = None
-        imp_list = imp.tolist() if imp is not None else None
-        return {"accuracy": round(acc, 4), "samples": len(y), "importance": imp_list}
+    def metrics(self, X: list[list[float]], y01: list[int]) -> dict:
+        if not X or not y01:
+            return {"accuracy": 0.0, "samples": 0, "importance": None}
+        correct = 0
+        for x, y in zip(X, y01):
+            p = self._sigmoid(self._dot(self.weights, x) + self.bias)
+            if (1 if p >= 0.5 else 0) == y:
+                correct += 1
+        acc = correct / len(y01)
+        # feature importance = absolute standardized weight
+        importance = [round(abs(w), 6) for w in self.weights]
+        return {"accuracy": round(acc, 4), "samples": len(y01), "importance": importance}
 
     def predict_proba(self, candles: list[dict]) -> float | None:
         """P(next candle closes UP), using only info up to `candles`."""
-        if self.model is None:
+        if not self.weights:
             return None
         f = extract_features(candles)
         if not f:
             return None
-        import numpy as np
-        proba = self.model.predict_proba(np.array([f]))[0]
-        # classes are [-1, 1]; map to P(up)
-        idx = list(self.model.classes_).index(1) if 1 in self.model.classes_ else None
-        return float(proba[idx]) if idx is not None else None
+        x = self._standardize(f)
+        return self._sigmoid(self._dot(self.weights, x) + self.bias)
 
     # ---------- persistence ----------
     def save(self, path: str) -> str:
@@ -101,8 +136,13 @@ class SignalModel:
             return False
         with open(path, "rb") as fh:
             data = pickle.load(fh)
-        self.model = data["model"]
+        m = data.get("model") or {}
+        self.weights = m.get("weights", [])
+        self.bias = m.get("bias", 0.0)
+        self.mean = m.get("mean", [])
+        self.std = m.get("std", [])
         self.vote_weights = data.get("weights", {})
         self.model_type = data.get("type", self.model_type)
         self.trained_at = data.get("trained_at", "")
-        return self.model is not None
+        self.model = m
+        return bool(self.weights)
