@@ -52,7 +52,12 @@ def cmd_demo(db, source, cfg):
     log.info('Synthetic demo complete. No real orders or external database writes.')
 
 
-COMMANDS = {'train': cmd_train, 'backtest': cmd_backtest, 'live': cmd_live, 'demo': cmd_demo}
+def cmd_doctor(db, source, cfg):
+    from .diagnostics import connection_report
+    print(connection_report(source, cfg))
+
+
+COMMANDS = {'doctor': cmd_doctor, 'train': cmd_train, 'backtest': cmd_backtest, 'live': cmd_live, 'demo': cmd_demo}
 
 
 def main():
@@ -72,6 +77,8 @@ def main():
             cfg.state_dir = str(Path(directory) / 'state')
             db = SQLiteDatabase(str(Path(directory) / 'demo.db'))
             return cmd_demo(db, DemoDataSource(), cfg)
+    if command == 'doctor':
+        return cmd_doctor(None, get_source(cfg), cfg)
     db = get_database(cfg)
     log.info('EUR/USD · %s · PAPER ONLY', 'DEMO SYNTHETIC' if cfg.use_demo_data else 'LIVE DATA')
     with single_instance(db, cfg):

@@ -23,22 +23,21 @@ class Candle:
 
 
 def parse_ts(value) -> int:
-    """Parse a Twelve Data timestamp (epoch int/float or 'YYYY-MM-DD HH:MM:SS') to epoch seconds."""
-    if value is None:
+    """Epoch or ISO-8601 time. Naive Twelve Data timestamps are requested in UTC."""
+    if value is None or isinstance(value, bool):
         return 0
-    if isinstance(value, (int, float)):
-        return int(value)
     s = str(value).strip()
     try:
         return int(float(s))
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
-        try:
-            return int(datetime.strptime(s, fmt).replace(tzinfo=timezone.utc).timestamp())
-        except ValueError:
-            continue
-    return 0
+    try:
+        date = datetime.fromisoformat(s.replace('Z', '+00:00'))
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return int(date.timestamp())
+    except (ValueError, OverflowError, OSError):
+        return 0
 
 
 class TwelveDataClient:
@@ -47,6 +46,8 @@ class TwelveDataClient:
     def __init__(self, api_key: str, pair: str = "EUR/USD"):
         self.api_key = api_key
         self.pair = pair
+        from .calendar_feed import WeeklyCalendar
+        self.calendar = WeeklyCalendar()
 
     def _symbol(self) -> str:
         return self.pair  # canonical Twelve Data forex symbol: EUR/USD
@@ -78,21 +79,9 @@ class TwelveDataClient:
         candles.sort(key=lambda c: c.ts)
         return candles
 
-    # ---- REST: economic calendar (high-impact events for news filtering) ----
     def fetch_calendar(self) -> list[dict]:
-        import requests
-        params = {"apikey": self.api_key}
-        r = requests.get(f"{self.BASE}/economic_calendar", params=params, timeout=15)
-        r.raise_for_status()
-        payload = r.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
-            raise ValueError("Calendar unavailable or unsupported by provider plan")
-        events = payload["events"]
-        return [
-            {"ts": parse_ts(e.get("time")), "importance": e.get("importance", ""),
-             "title": e.get("title", "")}
-            for e in events
-        ]
+        """Separate public weekly calendar; never call the invalid market API route."""
+        return self.calendar.fetch().events
 
     async def stream(self, timeframes: tuple, on_candle):
         """Poll completed REST candles. Never treat quote ticks as finished OHLC."""
@@ -162,3 +151,17 @@ def get_source(cfg) -> TwelveDataClient | DemoDataSource:
     if cfg.use_demo_data:
         return DemoDataSource(cfg.pair)
     return TwelveDataClient(cfg.twelvedata_api_key, cfg.pair)
+
+
+def candle_timing(candles, step, now=None):
+    """Separate candle OPEN age from CLOSE age and the current entry window."""
+    now = int(time.time()) if now is None else int(now)
+    completed = completed_candles(candles, step, now)
+    if not completed:
+        return {'available': False, 'current': False, 'entry_fresh': False,
+                'open_age': None, 'close_age': None, 'latest_ts': None}
+    latest = completed[-1].ts
+    close_age = now - latest - step
+    return {'available': True, 'current': latest == (now // step - 1) * step,
+            'entry_fresh': 0 <= close_age <= 30, 'open_age': now - latest,
+            'close_age': close_age, 'latest_ts': latest}

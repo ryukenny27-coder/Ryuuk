@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import time
 
-from .data import completed_candles
+from .data import candle_timing, completed_candles
 from .model import SignalModel
 from .news import NewsFilter
 from .paper import PaperEngine
@@ -65,6 +65,7 @@ class PaperService:
             self.telegram = TelegramClient(cfg.telegram_bot_token, cfg.telegram_chat_id)
         self.repair_requested = False
         self.last_data_error = ''
+        self.last_timing = candle_timing([], self.engine.step)
         self.control = ControlRoom(self.engine, self.trainer, cfg, self.request_repair)
         self.training_lock = asyncio.Lock()
 
@@ -78,10 +79,23 @@ class PaperService:
             return True
         return False
 
+    async def fetch_candles(self):
+        """A provider may publish just after :02. Retry, but never extend entry age."""
+        boundary = int(time.time()) // self.engine.cadence * self.engine.cadence
+        deadline = boundary + 30
+        for attempt in range(3):
+            candles = await asyncio.to_thread(self.source.fetch_history, self.cfg.paper_timeframe, 300)
+            now = time.time()
+            self.last_timing = candle_timing(candles, self.engine.step, now)
+            if (self.last_timing['entry_fresh'] or self.cfg.use_demo_data or attempt == 2
+                    or now + 10 > deadline):
+                return completed_candles(candles, self.engine.step, now)
+            await asyncio.sleep(10)
+        return []
+
     async def refresh(self):
         step = self.engine.step
-        candles = await asyncio.to_thread(self.source.fetch_history, self.cfg.paper_timeframe, 300)
-        candles = completed_candles(candles, step)
+        candles = await self.fetch_candles()
         if not candles:
             raise ValueError('No valid completed candles')
         rows = [vars(c).copy() for c in candles]
@@ -115,13 +129,23 @@ class PaperService:
             checks.append('Storage needs owner attention')
         try:
             await asyncio.to_thread(self.news.refresh)
-            checks.append('News OK' if self.news.available else 'News unavailable — new signals blocked')
+            if not self.news.available:
+                checks.append(f'News unavailable — new signals blocked ({self.news.last_error})')
+            elif self.news.blocked():
+                checks.append('News/holiday block active — new signals blocked')
+            else:
+                checks.append('News OK — public weekly EUR/USD calendar')
         except Exception:
             checks.append('News needs owner attention')
         try:
             await self.refresh()
-            fresh = int(time.time()) - self.engine.state['last_data_ts'] - self.engine.step <= 30
-            checks.append('Fresh data OK' if fresh else 'Data stale / market closed — no new signals')
+            age = self.last_timing['close_age']
+            if self.last_timing['current']:
+                checks.append(f'Data current — latest candle closed {age}s ago')
+                if not self.last_timing['entry_fresh']:
+                    checks.append('Entry window closed — wait for the next boundary')
+            else:
+                checks.append(f'Data delayed / market closed — latest candle closed {age}s ago; new signals blocked')
         except Exception:
             checks.append('Data unavailable — check provider/key/plan')
         checks.append('Valid model reloaded' if self.reload_model() else 'Model unavailable — waiting for training')
