@@ -37,7 +37,7 @@ class Signal:
         d = "LONG" if self.direction > 0 else "SHORT"
         return (
             f"{self.pair} {self.timeframe} -> {d}\n"
-            f"Confidence: {self.confidence:.0%}\n"
+            f"Score: {self.confidence:.0%}\n"
             f"Entry: {self.entry:.5f} | Target: {self.target:.5f} | Stop: {self.stop:.5f}\n"
             f"Regime: {self.regime}"
         )
@@ -45,8 +45,8 @@ class Signal:
 
 class Predictor:
     def __init__(self, model: SignalModel, db, respect_session: bool = True,
-                 news_filter=None):
-        self.cfg = get_config()
+                 news_filter=None, cfg=None):
+        self.cfg = cfg or get_config()
         self.model = model
         self.db = db
         self.indicators = all_indicators()
@@ -60,6 +60,8 @@ class Predictor:
         if not self.respect_session:
             return True
         t = time.gmtime(ts or int(time.time()))
+        if t.tm_wday >= 5:
+            return False
         for (start, end) in self.cfg.trade_hours_gmt:
             if start <= t.tm_hour < end:
                 return True
@@ -81,11 +83,11 @@ class Predictor:
         return not self.news.blocked()
 
     # ---- core ----
-    def predict(self, candles: list[dict], timeframe: str) -> Signal | None:
+    def predict(self, candles: list[dict], timeframe: str, now: int | None = None) -> Signal | None:
         # need enough history for features, votes, and regime detection
         if len(candles) < 30:
             return None
-        if (not self._in_session() or not self._loss_budget_ok()
+        if (not self._in_session(now) or not self._loss_budget_ok()
                 or not self._cap_ok() or not self._news_ok()):
             return None
 
@@ -115,7 +117,7 @@ class Predictor:
         direction = result.direction
         # blend vote direction with model probability; require agreement in spirit
         model_dir = 1 if p_up >= 0.5 else -1
-        if direction != model_dir and p_up < 0.55:
+        if direction != model_dir:
             return None  # model disagrees strongly => block
 
         # confidence: model prob aligned with vote margin
@@ -134,7 +136,7 @@ class Predictor:
             target, stop = entry - rng * 1.2, entry + rng * 0.8
 
         return Signal(
-            ts=int(time.time()), pair=self.cfg.pair, timeframe=timeframe,
+            ts=c["ts"] + (60 if timeframe == "1m" else 180), pair=self.cfg.pair, timeframe=timeframe,
             direction=direction, confidence=confidence,
             entry=entry, target=target, stop=stop, regime=regime.name,
             votes={v.name: v.direction for v in result.votes},

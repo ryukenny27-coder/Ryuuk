@@ -1,12 +1,11 @@
-"""Data layer: Twelve Data REST + WebSocket streaming, with a demo fallback.
+"""Data layer: completed Twelve Data REST candles, or explicit synthetic mode.
 
-Live path:  WebSocket for real-time candles (zero polling lag), REST for history.
+Live path: REST polling of completed candles and historical data.
 Demo path:  deterministic synthetic EUR/USD generator so everything runs without an API key.
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import random
 import time
 from dataclasses import dataclass
@@ -50,20 +49,24 @@ class TwelveDataClient:
         self.pair = pair
 
     def _symbol(self) -> str:
-        return self.pair.replace("/", "")  # EURUSD for Twelve Data
+        return self.pair  # canonical Twelve Data forex symbol: EUR/USD
 
     # ---- REST: history ----
     def fetch_history(self, timeframe: str, limit: int = 1500) -> list[Candle]:
         import requests
         params = {
             "symbol": self._symbol(),
-            "interval": timeframe,
+            "interval": {"1m": "1min", "3m": "3min"}[timeframe],
+            "timezone": "UTC",
             "outputsize": limit,
             "apikey": self.api_key,
         }
         r = requests.get(f"{self.BASE}/time_series", params=params, timeout=15)
         r.raise_for_status()
-        data = r.json().get("values", [])
+        payload = r.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("values"), list):
+            raise ValueError("Market provider returned no valid candles; check API plan/key")
+        data = payload["values"]
         candles = []
         for v in data:
             candles.append(Candle(
@@ -81,46 +84,28 @@ class TwelveDataClient:
         params = {"apikey": self.api_key}
         r = requests.get(f"{self.BASE}/economic_calendar", params=params, timeout=15)
         r.raise_for_status()
-        events = r.json().get("events", [])
+        payload = r.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+            raise ValueError("Calendar unavailable or unsupported by provider plan")
+        events = payload["events"]
         return [
             {"ts": parse_ts(e.get("time")), "importance": e.get("importance", ""),
              "title": e.get("title", "")}
             for e in events
         ]
 
-    # ---- WebSocket: live candle stream (auto-reconnecting) ----
     async def stream(self, timeframes: tuple, on_candle):
-        import websockets
-
-        async def _listen(tf: str):
-            url = (
-                f"wss://ws.twelvedata.com/v1/quotes?symbol={self._symbol()}"
-                f"&interval={tf}&apikey={self.api_key}"
-            )
-            while True:
-                try:
-                    async with websockets.connect(url, ping_interval=20) as ws:
-                        while True:
-                            msg = await ws.recv()
-                            try:
-                                payload = json.loads(msg)
-                                for item in payload.get("data", []):
-                                    c = Candle(
-                                        ts=parse_ts(item.get("datetime")),
-                                        open=float(item["open"]), high=float(item["high"]),
-                                        low=float(item["low"]), close=float(item["close"]),
-                                        volume=float(item.get("volume", 0) or 0),
-                                    )
-                                    await on_candle(c, tf)
-                            except (json.JSONDecodeError, KeyError, ValueError):
-                                continue
-                except Exception as e:
-                    log_err = f"ws {tf}: {e}; reconnecting in 5s"
-                    import logging
-                    logging.getLogger("ryuuk.data").warning(log_err)
-                    await asyncio.sleep(5)
-
-        await asyncio.gather(*(_listen(tf) for tf in timeframes))
+        """Poll completed REST candles. Never treat quote ticks as finished OHLC."""
+        seen = {tf: 0 for tf in timeframes}
+        while True:
+            for tf in timeframes:
+                step = 60 if tf == "1m" else 180
+                candles = await asyncio.to_thread(self.fetch_history, tf, 100)
+                for candle in completed_candles(candles, step):
+                    if candle.ts > seen[tf]:
+                        seen[tf] = candle.ts
+                        await on_candle(candle, tf)
+            await asyncio.sleep(60 - time.time() % 60 + 2)
 
 
 class DemoDataSource:
@@ -132,52 +117,45 @@ class DemoDataSource:
     def __init__(self, pair: str = "EUR/USD", seed: int = 42):
         self.pair = pair
         self.seed = seed
-        self.rng = random.Random(seed)
-        self.price = 1.0850
-        self.trend = 0.0
-
-    def _next(self) -> Candle:
-        self.trend += self.rng.gauss(0, 0.00002)
-        self.trend = max(-0.0003, min(0.0003, self.trend))
-        drift = self.trend + self.rng.gauss(0, 0.00004)
-        open_ = self.price
-        close = max(0.5, open_ + drift)
-        span = abs(drift) * self.rng.uniform(1.2, 2.5)
-        high = max(open_, close) + span * self.rng.uniform(0.2, 1.0)
-        low = min(open_, close) - span * self.rng.uniform(0.2, 1.0)
-        self.price = close
-        return Candle(
-            ts=int(time.time()), open=open_, high=high, low=low,
-            close=close, volume=self.rng.uniform(100, 900),
-        )
-
     def fetch_history(self, timeframe: str, limit: int = 1500) -> list[Candle]:
-        candles = []
+        import math
         step = 60 if timeframe == "1m" else 180
-        now = int(time.time())
-        # reset generator so every call returns the same deterministic series
-        self.rng = random.Random(self.seed)
-        self.trend = 0.0
-        self.price = 1.0850
-        for i in range(limit):
-            c = self._next()
-            c.ts = now - (limit - i) * step
-            candles.append(c)
-        self.price = candles[-1].close
+        end = int(time.time()) // step * step
+        def price(ts):
+            rng = random.Random(f"{self.seed}:{ts}:{step}")
+            return 1.085 + .001 * math.sin(ts / 3600) + rng.gauss(0, .00004)
+        candles = []
+        for ts in range(end - max(0, limit) * step, end, step):
+            o, c = price(ts), price(ts + step)
+            wiggle = random.Random(f"wick:{self.seed}:{ts}:{step}").uniform(.00001, .00008)
+            candles.append(Candle(ts, o, max(o, c) + wiggle, min(o, c) - wiggle, c, 100.))
         return candles
 
     def fetch_calendar(self) -> list[dict]:
-        return []  # demo mode has no news events
+        return []
 
-    def stream(self, timeframes: tuple, on_candle):
-        async def _run():
-            while True:
-                c = self._next()
-                for tf in timeframes:
-                    await on_candle(Candle(ts=c.ts, open=c.open, high=c.high, low=c.low,
-                                           close=c.close, volume=c.volume), tf)
-                await asyncio.sleep(1 if len(timeframes) == 1 else 3)
-        return _run()
+    async def stream(self, timeframes: tuple, on_candle):
+        while True:
+            for tf in timeframes:
+                candles = self.fetch_history(tf, 1)
+                if candles:
+                    await on_candle(candles[-1], tf)
+            await asyncio.sleep(60 - time.time() % 60 + 2)
+
+
+def completed_candles(candles, step, now=None):
+    """Validate OHLC and discard forming candles, duplicates and bad timestamps."""
+    import math
+    now = int(time.time()) if now is None else now
+    rows = {}
+    for c in candles:
+        if (c.ts <= 0 or c.ts % step or c.ts + step > now
+                or not all(math.isfinite(v) and v > 0 for v in (c.open, c.high, c.low, c.close))
+                or c.high < max(c.open, c.close) or c.low > min(c.open, c.close)
+                or c.low > c.high):
+            continue
+        rows[c.ts] = c
+    return [rows[ts] for ts in sorted(rows)]
 
 
 def get_source(cfg) -> TwelveDataClient | DemoDataSource:

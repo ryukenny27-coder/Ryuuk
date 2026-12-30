@@ -27,7 +27,7 @@ class Alerter:
                 timeout=5,
             )
         except Exception as e:
-            log.warning("telegram alert failed: %s", e)
+            log.warning("telegram alert failed (%s)", type(e).__name__)
 
     def _dashboard(self, signal) -> None:
         try:
@@ -42,4 +42,4 @@ class Alerter:
                 timeout=3,
             )
         except Exception as e:
-            log.debug("dashboard push failed: %s", e)
+            log.debug("dashboard push failed (%s)", type(e).__name__)

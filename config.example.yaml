@@ -1,0 +1,14 @@
+# Copy to config.yaml for local overrides. Never put secrets in this example.
+pair: EUR/USD
+paper_timeframe: 1m
+signal_interval_seconds: 300
+session_trade_target: 20
+confidence_threshold: 0.75
+trade_hours_gmt: [[8, 16]]
+block_news_minutes: 10
+news_max_age_seconds: 1800
+retrain_every_minutes: 60
+train_min_samples: 500
+holdout_ratio: 0.25
+validation_min_samples: 100
+shadow_min_samples: 100

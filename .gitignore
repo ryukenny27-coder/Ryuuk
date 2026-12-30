@@ -5,3 +5,9 @@ ryuuk.db
 models/
 .env
 config.yaml
+.ryuuk/
+*.db
+*.db-*
+*.db.lock
+.coverage
+htmlcov/

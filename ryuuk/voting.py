@@ -38,7 +38,7 @@ def run_vote(votes: list[Vote], min_indicators: int = 3,
     for v in votes:
         w = weights.get(v.name, v.weight)
         strength = v.strength
-        if strength < abstain_noise:
+        if v.direction not in (-1, 1) or strength < abstain_noise:
             detailed.append(Vote(v.name, 0, strength, w))
             continue
         if v.direction == 1:

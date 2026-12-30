@@ -1,7 +1,7 @@
 """All trading methods as non-lagging voting indicators.
 
 Each indicator looks at the most recent completed candle(s) plus the CURRENT
-forming candle's real-time read — no slow/lagging averages. Every indicator
+latest completed candle's price action — no slow/lagging averages. Every indicator
 returns a Vote: direction (+1 long / -1 short / 0 abstain) and strength [0,1].
 
 Methods included:
@@ -9,7 +9,6 @@ Methods included:
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 
@@ -56,7 +55,7 @@ class TrendIndicator(IndicatorBase):
 
 
 class MomentumIndicator(IndicatorBase):
-    """Current-candle impulse + RSI-like momentum on the forming candle."""
+    """Current-candle impulse + RSI-like momentum on the latest completed candle."""
 
     name = "momentum"
 
@@ -97,7 +96,7 @@ class BreakoutIndicator(IndicatorBase):
     def vote(self, ctx: dict) -> Vote:
         prev_hi = ctx["prev_high"]
         prev_lo = ctx["prev_low"]
-        c, h, l = ctx["c"], ctx["h"], ctx["l"]
+        c = ctx["c"]
         rng = _rng(prev_hi, prev_lo)
         up_break = (c - prev_hi) / rng
         dn_break = (prev_lo - c) / rng
@@ -128,7 +127,7 @@ class VolatilityIndicator(IndicatorBase):
 
 
 class ScalpingIndicator(IndicatorBase):
-    """Scalping impulse: body direction + wick rejection on the forming candle,
+    """Scalping impulse: body direction + wick rejection on the latest completed candle,
     plus micro-momentum alignment. Fastest, most current-candle-reactive vote."""
 
     name = "scalping"

@@ -1,16 +1,14 @@
 """Non-lagging feature engine.
 
-Every feature is computed from the most recent completed candles plus the
-CURRENT forming candle — no lagging averages. Features feed the model and
+Every feature is computed from completed candles only. Features feed the model and
 the indicator context.
 """
 from __future__ import annotations
 
-import math
 
 
 def build_context(candles: list[dict]) -> dict:
-    """Context for indicator voting: uses completed candles + current forming one."""
+    """Context for indicator voting: uses completed candles only."""
     c = candles[-1]
     completed = candles[:-1]
     closes = [x["close"] for x in completed]
@@ -77,7 +75,7 @@ def extract_features(candles: list[dict]) -> list[float]:
 
 
 def make_label(candles: list[dict]) -> int:
-    """Target: did the NEXT (current/forming) candle close up (+1) or down (-1)?"""
+    """Direction of the final candle. Pass the target candle, never feature inputs."""
     if len(candles) < 2:
         return 0
     o, c = candles[-1]["open"], candles[-1]["close"]
@@ -93,3 +91,15 @@ FEATURE_NAMES = [
     "mom_3", "mom_6", "vol_ratio", "range_pos",
     "up_streak", "last_delta",
 ]
+
+
+def supervised_samples(candles: list[dict], step: int = 60):
+    """Features end at T; labels use T+1. Never label T using T's own features."""
+    for i in range(29, len(candles) - 1):
+        recent = candles[i - 29:i + 2]
+        if any(b["ts"] - a["ts"] != step for a, b in zip(recent, recent[1:])):
+            continue  # no targets across market closures or missing candles
+        features = extract_features(candles[:i + 1])
+        label = make_label(candles[i:i + 2])
+        if features and label:
+            yield candles[:i + 1], features, label
